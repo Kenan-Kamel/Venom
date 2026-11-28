@@ -92,6 +92,7 @@ class GccFanalyzer(Analyzer):
             return []
 
         use_sarif = self._supports_sarif()
+        inc_flags = self.include_flags(target_path)
         findings: list[dict] = []
 
         for fpath in files:
@@ -99,19 +100,20 @@ class GccFanalyzer(Analyzer):
             compiler = "g++" if ext in (".cpp", ".cc", ".cxx") else "gcc"
             try:
                 if use_sarif:
-                    findings.extend(self._run_sarif(compiler, fpath))
+                    findings.extend(self._run_sarif(compiler, fpath, inc_flags))
                 if not findings:
-                    findings.extend(self._run_text(compiler, fpath))
+                    findings.extend(self._run_text(compiler, fpath, inc_flags=inc_flags))
             except Exception:
                 continue
         return findings
 
-    def _run_sarif(self, compiler: str, fpath: str) -> list[dict]:
-        r = self.run([
-            compiler, "-fanalyzer", "-fdiagnostics-format=sarif-stderr",
-            "-c", "-o", "/dev/null",
-            fpath,
-        ], timeout=120)
+    def _run_sarif(self, compiler: str, fpath: str, inc_flags=None) -> list[dict]:
+        cmd = [compiler, "-fanalyzer", "-fdiagnostics-format=sarif-stderr",
+               "-c", "-o", "/dev/null"]
+        if inc_flags:
+            cmd.extend(inc_flags)
+        cmd.append(fpath)
+        r = self.run(cmd, timeout=120)
 
         findings = []
         for line in r.stderr.splitlines():
@@ -180,11 +182,13 @@ class GccFanalyzer(Analyzer):
                 ))
         return findings
 
-    def _run_text(self, compiler: str, fpath: str, stderr: str | None = None) -> list[dict]:
+    def _run_text(self, compiler: str, fpath: str, stderr: str | None = None, inc_flags=None) -> list[dict]:
         if stderr is None:
-            r = self.run([
-                compiler, "-fanalyzer", "-c", "-o", "/dev/null", fpath,
-            ], timeout=120)
+            cmd = [compiler, "-fanalyzer", "-c", "-o", "/dev/null"]
+            if inc_flags:
+                cmd.extend(inc_flags)
+            cmd.append(fpath)
+            r = self.run(cmd, timeout=120)
             stderr = r.stderr
 
         findings = []

@@ -34,6 +34,10 @@ def main():
     parser.add_argument("--git-meta", help="Path to JSON file with git metadata (from scan-lib.sh)")
     parser.add_argument("--model", default=None,
                         help="LLM model for triage (default: claude-sonnet-5-5)")
+    parser.add_argument("--confirm", action="store_true",
+                        help="Run sanitizer confirmation (ASan/UBSan) on findings")
+    parser.add_argument("--evaluate", action="store_true",
+                        help="Generate evaluation report with precision@k and ablations")
     args = parser.parse_args()
 
     if args.tui or (not args.target and sys.stdin.isatty()):
@@ -185,6 +189,34 @@ def main():
             print("  Set ANTHROPIC_API_KEY to enable agentic LLM triage")
     else:
         print("\n[5/5] LLM triage — skipped (--no-llm)")
+
+    # Phase 5b: Sanitizer confirmation
+    if args.confirm:
+        print(f"\n[5b] Sanitizer confirmation — validating top candidates...")
+        from venom.confirm import SanitizerConfirmer
+
+        confirmer = SanitizerConfirmer(target, verbose=args.verbose)
+        top_for_confirm = [f for f in ranked
+                           if f.get("triage", {}).get("verdict") in ("confirmed", "likely", "untriaged")]
+        confirmed_list, all_crashes = confirmer.confirm_findings(top_for_confirm[:args.top_k])
+        print(f"  Sanitizer crashes detected: {len(all_crashes)}")
+        print(f"  Findings matched to crashes: {len(confirmed_list)}")
+        confirmer.cleanup()
+
+    # Phase 6: Evaluation
+    if args.evaluate:
+        print(f"\n[eval] Generating evaluation report...")
+        from venom.evaluate import VenomEvaluator
+
+        evaluator = VenomEvaluator(ranked, metadata={
+            "target": target,
+            "analyzers_used": list(dict.fromkeys(available_analyzers)),
+            "tiers_run": active_tiers,
+        })
+        eval_path = os.path.join(output_dir, "venom-evaluation.json")
+        evaluator.generate_report(eval_path)
+        evaluator.print_summary()
+        print(f"  Evaluation: {eval_path}")
 
     # Generate outputs
     print(f"\n{'='*60}")

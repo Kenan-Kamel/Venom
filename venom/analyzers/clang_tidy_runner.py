@@ -71,6 +71,7 @@ class ClangTidyAnalyzer(Analyzer):
         if not files:
             return []
 
+        self._inc_flags = self.include_flags(target_path)
         findings: list[dict] = []
         for fpath in files:
             try:
@@ -81,7 +82,9 @@ class ClangTidyAnalyzer(Analyzer):
 
     def _analyze_file(self, cmd: str, fpath: str) -> list[dict]:
         ext = os.path.splitext(fpath)[1].lower()
-        extra_arg = f"--extra-arg=-std={'c++17' if ext in self.CPP_EXTENSIONS else 'c17'}"
+        extra_args = [f"--extra-arg=-std={'c++17' if ext in self.CPP_EXTENSIONS else 'c17'}"]
+        for inc in getattr(self, "_inc_flags", []):
+            extra_args.append(f"--extra-arg={inc}")
 
         checks = ",".join([
             "clang-analyzer-*",
@@ -106,7 +109,7 @@ class ClangTidyAnalyzer(Analyzer):
         r = self.run([
             cmd,
             f"--checks=-*,{checks}",
-            extra_arg,
+            *extra_args,
             "--quiet",
             fpath,
             "--",

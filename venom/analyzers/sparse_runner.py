@@ -46,10 +46,11 @@ class SparseAnalyzer(Analyzer):
         if not files:
             return []
 
+        inc_flags = self.include_flags(target_path)
         findings: list[dict] = []
         for fpath in files:
             try:
-                r = self.run(["sparse", fpath], timeout=60)
+                r = self.run(["sparse"] + inc_flags + [fpath], timeout=60)
                 findings.extend(self._parse(r.stderr))
             except Exception:
                 continue

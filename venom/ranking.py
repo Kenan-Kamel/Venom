@@ -11,7 +11,27 @@ WEIGHTS = {
 }
 
 
-def pagerank(graph, damping=0.85, iterations=50, tol=1e-6):
+TOOL_RELIABILITY = {
+    "gcc-fanalyzer": 0.75,
+    "clang-sa": 0.80,
+    "infer": 0.78,
+    "ikos": 0.72,
+    "frama-c-eva": 0.70,
+    "saber-svf": 0.65,
+    "codeql": 0.82,
+    "goblint": 0.68,
+    "cppcheck": 0.50,
+    "flawfinder": 0.30,
+    "clang-tidy": 0.55,
+    "semgrep": 0.60,
+    "sparse": 0.45,
+    "coccinelle": 0.58,
+    "smatch": 0.62,
+    "knighter": 0.55,
+}
+
+
+def pagerank(graph, damping=0.85, iterations=50, tol=1e-6, personalization=None):
     nodes = set(graph.keys())
     for targets in graph.values():
         nodes.update(targets)
@@ -21,10 +41,20 @@ def pagerank(graph, damping=0.85, iterations=50, tol=1e-6):
         return {}
 
     idx = {node: i for i, node in enumerate(nodes)}
-    scores = [1.0 / n] * n
+
+    if personalization:
+        total = sum(personalization.get(node, 0) for node in nodes)
+        if total > 0:
+            teleport = [personalization.get(node, 0) / total for node in nodes]
+        else:
+            teleport = [1.0 / n] * n
+    else:
+        teleport = [1.0 / n] * n
+
+    scores = list(teleport)
 
     for _ in range(iterations):
-        new_scores = [(1.0 - damping) / n] * n
+        new_scores = [(1.0 - damping) * teleport[i] for i in range(n)]
         for node, targets in graph.items():
             if not targets:
                 share = scores[idx[node]] * damping / n
@@ -69,9 +99,12 @@ class EvidenceGraph:
         for func_name, loc in modeler.function_locations.items():
             self.add_function(func_name, loc["file"])
 
-    def compute_pagerank(self):
+    def compute_pagerank(self, entry_points=None):
         graph = {k: list(v) for k, v in self.call_graph.items()}
-        return pagerank(graph)
+        personalization = None
+        if entry_points:
+            personalization = {ep: 1.0 for ep in entry_points}
+        return pagerank(graph, personalization=personalization)
 
     def get_callers(self, func_name, depth=2):
         result = set()
@@ -108,15 +141,14 @@ class CandidateRanker:
         self._pagerank = None
 
     def rank(self, findings):
-        self._pagerank = self.graph.compute_pagerank()
+        entry_points = self._collect_entry_points()
+        self._pagerank = self.graph.compute_pagerank(entry_points=entry_points)
         max_pr = max(self._pagerank.values()) if self._pagerank else 1.0
-
-        max_corrob = max((f.get("corroboration", 1) for f in findings), default=1)
 
         scored = []
         for f in findings:
             func_name = find_function_at_line(f["file"], f["line"])
-            s_corrob = min(f.get("corroboration", 1) / max(max_corrob, 1), 1.0)
+            s_corrob = self._corroboration_score(f)
             s_severity = severity_score(f["severity"])
             s_taint = self._taint_score(func_name)
             s_centrality = (self._pagerank.get(func_name, 0) / max_pr) if max_pr > 0 else 0
@@ -143,6 +175,22 @@ class CandidateRanker:
             f["rank"] = i + 1
 
         return scored
+
+    def _collect_entry_points(self):
+        entry_points = set()
+        if self.modeler:
+            for iface in self.modeler.file_interfaces.values():
+                entry_points.update(iface.get("entry_points", []))
+                entry_points.update(iface.get("exported", []))
+        return entry_points or None
+
+    def _corroboration_score(self, finding):
+        analyzers = finding.get("analyzers", [finding.get("analyzer", "unknown")])
+        if not analyzers:
+            return 0.0
+        weighted = sum(TOOL_RELIABILITY.get(a, 0.5) for a in analyzers)
+        max_possible = len(analyzers) * 1.0
+        return min(weighted / max(max_possible, 1.0), 1.0)
 
     def _taint_score(self, func_name):
         if not func_name:

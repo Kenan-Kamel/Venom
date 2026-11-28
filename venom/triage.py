@@ -11,6 +11,41 @@ try:
 except ImportError:
     HAS_ANTHROPIC = False
 
+
+def _strip_comments(source):
+    result = []
+    i = 0
+    in_string = None
+    while i < len(source):
+        c = source[i]
+        if in_string:
+            result.append(c)
+            if c == '\\' and i + 1 < len(source):
+                i += 1
+                result.append(source[i])
+            elif c == in_string:
+                in_string = None
+        elif c in ('"', "'"):
+            in_string = c
+            result.append(c)
+        elif c == '/' and i + 1 < len(source):
+            if source[i + 1] == '/':
+                while i < len(source) and source[i] != '\n':
+                    i += 1
+                continue
+            elif source[i + 1] == '*':
+                i += 2
+                while i + 1 < len(source) and not (source[i] == '*' and source[i + 1] == '/'):
+                    i += 1
+                i += 2
+                continue
+            else:
+                result.append(c)
+        else:
+            result.append(c)
+        i += 1
+    return "".join(result)
+
 DEFAULT_MODEL = "claude-sonnet-5-5"
 MAX_AGENT_TURNS = 10
 
@@ -190,9 +225,12 @@ class LLMTriager:
         start = max(1, params.get("start_line", 1))
         end = min(len(lines), params.get("end_line", start + 100))
 
+        raw = "".join(lines[start - 1:end])
+        cleaned = _strip_comments(raw)
+        cleaned_lines = cleaned.split("\n")
         numbered = []
-        for i in range(start - 1, end):
-            numbered.append(f"{i + 1:5d}  {lines[i].rstrip()}")
+        for j, line in enumerate(cleaned_lines):
+            numbered.append(f"{start + j:5d}  {line.rstrip()}")
         return "\n".join(numbered) if numbered else "No lines in range."
 
     def _tool_function_info(self, params):

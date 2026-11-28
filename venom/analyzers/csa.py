@@ -80,24 +80,25 @@ class ClangStaticAnalyzer(Analyzer):
         if not files:
             return []
 
+        inc_flags = self.include_flags(target_path)
         findings: list[dict] = []
         for fpath in files:
             try:
-                findings.extend(self._analyze_file(clang, fpath))
+                findings.extend(self._analyze_file(clang, fpath, inc_flags))
             except Exception:
                 continue
         return findings
 
-    def _analyze_file(self, clang: str, fpath: str) -> list[dict]:
+    def _analyze_file(self, clang: str, fpath: str, inc_flags=None) -> list[dict]:
         ext = os.path.splitext(fpath)[1].lower()
         lang = "c++" if ext in self.CPP_EXTENSIONS else "c"
 
-        r = self.run([
-            clang, "--analyze",
-            "-x", lang,
-            "-Xanalyzer", "-analyzer-checker=core,unix,security,deadcode,cplusplus",
-            fpath,
-        ], timeout=120)
+        cmd = [clang, "--analyze", "-x", lang,
+               "-Xanalyzer", "-analyzer-checker=core,unix,security,deadcode,cplusplus"]
+        if inc_flags:
+            cmd.extend(inc_flags)
+        cmd.append(fpath)
+        r = self.run(cmd, timeout=120)
 
         return self._parse_text(r.stderr, fpath)
 

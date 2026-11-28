@@ -57,6 +57,26 @@ class Analyzer(ABC):
                     result.append(os.path.join(root, f))
         return result
 
+    def find_include_dirs(self, target_path: str) -> list[str]:
+        dirs = set()
+        base = os.path.abspath(target_path) if os.path.isdir(target_path) else os.path.dirname(os.path.abspath(target_path))
+        dirs.add(base)
+        for candidate in ("include", "../include", "inc", "../inc", "src", "../src"):
+            p = os.path.normpath(os.path.join(base, candidate))
+            if os.path.isdir(p):
+                dirs.add(p)
+        for root, subdirs, files in os.walk(base):
+            for f in files:
+                if f.endswith(".h") or f.endswith(".hpp"):
+                    dirs.add(root)
+                    break
+            if len(dirs) > 30:
+                break
+        return sorted(dirs)
+
+    def include_flags(self, target_path: str) -> list[str]:
+        return [flag for d in self.find_include_dirs(target_path) for flag in ("-I", d)]
+
     @staticmethod
     def read_snippet(filepath: str, line: int, context: int = 3) -> str:
         try:
