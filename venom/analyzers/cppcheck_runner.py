@@ -84,7 +84,7 @@ class CppcheckAnalyzer(Analyzer):
             target_path,
         ]
         try:
-            r = self.run(cmd, timeout=300)
+            r = self.run(cmd, timeout=900)
         except Exception:
             return []
 

@@ -31,10 +31,13 @@ dependencies = []
 llm = ["anthropic>=0.39.0"]
 semgrep = ["semgrep>=1.50.0"]
 flawfinder = ["flawfinder>=2.0.0"]
+treesitter = ["tree-sitter>=0.23.0", "tree-sitter-c>=0.23.0"]
 all = [
     "anthropic>=0.39.0",
     "semgrep>=1.50.0",
     "flawfinder>=2.0.0",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-c>=0.23.0",
 ]
 dev = [
     "pytest>=7.0",

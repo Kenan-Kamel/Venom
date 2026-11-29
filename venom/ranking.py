@@ -134,16 +134,23 @@ class EvidenceGraph:
 
 
 class CandidateRanker:
-    def __init__(self, evidence_graph, interface_modeler, weights=None):
+    def __init__(self, evidence_graph, interface_modeler, weights=None,
+                 call_graph=None, preprocess_result=None):
         self.graph = evidence_graph
         self.modeler = interface_modeler
         self.weights = weights or WEIGHTS
+        self.call_graph = call_graph
+        self.preprocess = preprocess_result
         self._pagerank = None
+        self._reachable = None
 
     def rank(self, findings):
         entry_points = self._collect_entry_points()
         self._pagerank = self.graph.compute_pagerank(entry_points=entry_points)
         max_pr = max(self._pagerank.values()) if self._pagerank else 1.0
+
+        if self.call_graph and entry_points:
+            self._reachable = self.call_graph.compute_reachability(entry_points)
 
         scored = []
         for f in findings:
@@ -161,6 +168,7 @@ class CandidateRanker:
             )
 
             f["score"] = round(score, 4)
+            f["composite_score"] = f["score"]
             f["score_breakdown"] = {
                 "corroboration": round(s_corrob, 4),
                 "severity": round(s_severity, 4),
@@ -168,6 +176,7 @@ class CandidateRanker:
                 "centrality": round(s_centrality, 4),
             }
             f["function"] = func_name
+            f["reachable"] = bool(self._reachable and func_name and func_name in self._reachable)
             scored.append(f)
 
         scored.sort(key=lambda x: x["score"], reverse=True)
@@ -178,10 +187,17 @@ class CandidateRanker:
 
     def _collect_entry_points(self):
         entry_points = set()
+
+        if self.preprocess:
+            for ep in self.preprocess.entry_points:
+                entry_points.add(ep.get("function", ""))
+
         if self.modeler:
             for iface in self.modeler.file_interfaces.values():
                 entry_points.update(iface.get("entry_points", []))
                 entry_points.update(iface.get("exported", []))
+
+        entry_points.discard("")
         return entry_points or None
 
     def _corroboration_score(self, finding):
@@ -195,11 +211,24 @@ class CandidateRanker:
     def _taint_score(self, func_name):
         if not func_name:
             return 0.0
-        if self.modeler.function_has_taint_flow(func_name):
+
+        # If we have a call graph with reachability, use it (the real deal)
+        if self._reachable is not None:
+            if func_name in self._reachable:
+                if self.modeler and self.modeler.function_has_taint_flow(func_name):
+                    return 1.0
+                if self.modeler and self.modeler.function_touches_taint(func_name):
+                    return 0.8
+                return 0.6
+            return 0.0
+
+        # Fallback: per-function heuristic (old behavior)
+        if self.modeler and self.modeler.function_has_taint_flow(func_name):
             return 1.0
-        if self.modeler.function_touches_taint(func_name):
+        if self.modeler and self.modeler.function_touches_taint(func_name):
             return 0.6
-        taint = self.modeler.get_function_taint(func_name)
-        if taint.get("sources") or taint.get("sinks"):
-            return 0.4
+        if self.modeler:
+            taint = self.modeler.get_function_taint(func_name)
+            if taint.get("sources") or taint.get("sinks"):
+                return 0.4
         return 0.0

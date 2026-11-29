@@ -199,6 +199,7 @@ def draw_footer(stdscr, text, h, w):
 MENU_ITEMS = [
     ("Run Scan", "Analyze a C/C++ project or directory"),
     ("Scan Library", "Clone and scan a git repository"),
+    ("Browse Findings", "Explore findings with filters and details"),
     ("Install Tools", "Check and install analysis tools"),
     ("Scan History", "Browse past scan results"),
     ("Open Viewer", "Open HTML viewer for a scan"),
@@ -296,12 +297,14 @@ def main_menu(stdscr):
             elif sel == 1:
                 scan_library_screen(stdscr)
             elif sel == 2:
-                install_tools_screen(stdscr)
+                findings_browser_screen(stdscr)
             elif sel == 3:
-                history_screen(stdscr)
+                install_tools_screen(stdscr)
             elif sel == 4:
-                open_viewer_screen(stdscr)
+                history_screen(stdscr)
             elif sel == 5:
+                open_viewer_screen(stdscr)
+            elif sel == 6:
                 return
         elif key == ord('q'):
             return
@@ -1128,6 +1131,450 @@ def _open_viewer_for(stdscr, entry):
     stdscr.keypad(True)
     curses.curs_set(0)
     init_colors()
+
+
+# ═══════════════════════════════════════════════════════════
+#  Findings Browser
+# ═══════════════════════════════════════════════════════════
+
+SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "unknown": 4}
+SEV_COLORS = {"critical": C_CRITICAL, "high": C_HIGH, "medium": C_MEDIUM, "low": C_LOW}
+
+
+def _load_findings_from_file(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        findings = data.get("findings", data if isinstance(data, list) else [])
+        meta = data.get("metadata", {})
+        return findings, meta
+    except (json.JSONDecodeError, OSError, TypeError):
+        return [], {}
+
+
+def _pick_results_file(stdscr):
+    entries = load_history()
+    entries = [e for e in entries if e.get("output_dir") and
+               (Path(e["output_dir"]) / "venom-results.json").exists()]
+
+    if not entries:
+        return None
+
+    sel = 0
+    scroll = 0
+
+    while True:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        draw_header(stdscr, "Select Scan Results", w)
+        safe_addstr(stdscr, 2, 2, "Pick a scan to browse findings:", curses.color_pair(C_TITLE))
+
+        visible = h - 6
+        for i in range(scroll, min(scroll + visible, len(entries))):
+            e = entries[i]
+            row = 4 + (i - scroll)
+            is_sel = i == sel
+            prefix = " > " if is_sel else "   "
+            attr = curses.color_pair(C_SELECTED) | curses.A_BOLD if is_sel else curses.A_NORMAL
+
+            target = e.get("repo_name") or os.path.basename(e.get("target", ""))
+            if len(target) > 20:
+                target = target[:17] + "..."
+            ts = e.get("scan_time", "")[:19].replace("T", " ")
+            count = e.get("findings_count", "?")
+            safe_addstr(stdscr, row, 2, f"{prefix}{target:20s}  {ts}  [{count} findings]", attr)
+
+        draw_footer(stdscr, "  j/k: navigate  |  Enter: select  |  p: type path  |  Esc: back", h, w)
+        stdscr.refresh()
+
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord('k')):
+            sel = max(0, sel - 1)
+            if sel < scroll:
+                scroll = sel
+        elif key in (curses.KEY_DOWN, ord('j')):
+            sel = min(len(entries) - 1, sel + 1)
+            if sel >= scroll + visible:
+                scroll = sel - visible + 1
+        elif key in (curses.KEY_ENTER, 10, 13):
+            return str(Path(entries[sel]["output_dir"]) / "venom-results.json")
+        elif key == ord('p'):
+            path = _text_input(stdscr, "Path to venom-results.json: ")
+            if path:
+                return os.path.expanduser(path)
+        elif key in (27, ord('q'), curses.KEY_BACKSPACE, 127):
+            return None
+
+
+def _text_input(stdscr, prompt):
+    h, w = stdscr.getmaxyx()
+    y = h - 3
+    safe_addstr(stdscr, y, 0, " " * (w - 1))
+    safe_addstr(stdscr, y, 2, prompt, curses.color_pair(C_ACCENT))
+    curses.curs_set(1)
+    stdscr.refresh()
+
+    buf = ""
+    while True:
+        safe_addstr(stdscr, y, 2 + len(prompt), buf + " " * 20)
+        try:
+            stdscr.move(y, 2 + len(prompt) + len(buf))
+        except curses.error:
+            pass
+        stdscr.refresh()
+
+        key = stdscr.getch()
+        if key in (curses.KEY_ENTER, 10, 13):
+            curses.curs_set(0)
+            return buf.strip()
+        elif key == 27:
+            curses.curs_set(0)
+            return ""
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            buf = buf[:-1]
+        elif 32 <= key < 127:
+            buf += chr(key)
+
+
+def findings_browser_screen(stdscr):
+    path = _pick_results_file(stdscr)
+    if not path:
+        return
+
+    findings, meta = _load_findings_from_file(path)
+    if not findings:
+        show_message(stdscr, "No findings in selected file.", C_WARN)
+        return
+
+    _browse_findings(stdscr, findings, meta, path)
+
+
+def _browse_findings(stdscr, findings, meta, source_path):
+    sel = 0
+    scroll = 0
+    filter_sev = None
+    filter_reachable = False
+    filter_analyzer = None
+    filter_cwe = None
+    sort_key = "score"
+    search_text = ""
+    detail_mode = False
+
+    all_analyzers = sorted({a for f in findings for a in f.get("analyzers", [f.get("analyzer", "?")])})
+    all_cwes = sorted({f.get("cwe_id") for f in findings if f.get("cwe_id")})
+
+    def apply_filters():
+        result = findings
+        if filter_sev:
+            result = [f for f in result if f.get("severity") == filter_sev]
+        if filter_reachable:
+            result = [f for f in result if f.get("reachable")]
+        if filter_analyzer:
+            result = [f for f in result if filter_analyzer in
+                      f.get("analyzers", [f.get("analyzer", "")])]
+        if filter_cwe:
+            result = [f for f in result if f.get("cwe_id") == filter_cwe]
+        if search_text:
+            q = search_text.lower()
+            result = [f for f in result if q in f.get("file", "").lower()
+                      or q in (f.get("function") or "").lower()
+                      or q in f.get("message", "").lower()]
+        if sort_key == "score":
+            result.sort(key=lambda x: x.get("score", 0), reverse=True)
+        elif sort_key == "severity":
+            result.sort(key=lambda x: SEV_ORDER.get(x.get("severity", "unknown"), 4))
+        elif sort_key == "file":
+            result.sort(key=lambda x: x.get("file", ""))
+        elif sort_key == "cwe":
+            result.sort(key=lambda x: x.get("cwe_id") or 0, reverse=True)
+        return result
+
+    while True:
+        filtered = apply_filters()
+
+        if detail_mode and filtered:
+            _finding_detail(stdscr, filtered[sel], findings)
+            detail_mode = False
+            continue
+
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+
+        target = meta.get("target", source_path)
+        if len(target) > 30:
+            target = "..." + target[-27:]
+        draw_header(stdscr, f"Findings: {target}", w)
+
+        y = 2
+        filters_active = []
+        if filter_sev:
+            filters_active.append(f"sev={filter_sev}")
+        if filter_reachable:
+            filters_active.append("reachable")
+        if filter_analyzer:
+            filters_active.append(f"tool={filter_analyzer}")
+        if filter_cwe:
+            filters_active.append(f"CWE-{filter_cwe}")
+        if search_text:
+            filters_active.append(f'"{search_text}"')
+
+        status = f"  {len(filtered)}/{len(findings)} findings"
+        if filters_active:
+            status += f"  [filters: {', '.join(filters_active)}]"
+        status += f"  sort: {sort_key}"
+        safe_addstr(stdscr, y, 0, status[:w-1], curses.color_pair(C_MUTED))
+        y += 1
+
+        # Column headers
+        hdr = f"{'#':>4s}  {'Sev':8s}  {'Score':>5s}  {'R':1s}  {'File':30s}  {'Line':>5s}  {'Function':20s}  {'CWE':>7s}  {'Analyzers'}"
+        safe_addstr(stdscr, y, 0, f"  {hdr}"[:w-1], curses.color_pair(C_MUTED) | curses.A_BOLD)
+        y += 1
+        safe_addstr(stdscr, y, 0, "  " + "─" * min(w - 4, 120), curses.color_pair(C_MUTED))
+        y += 1
+
+        visible = h - y - 2
+        if sel < scroll:
+            scroll = sel
+        if sel >= scroll + visible:
+            scroll = sel - visible + 1
+
+        for i in range(scroll, min(scroll + visible, len(filtered))):
+            f = filtered[i]
+            row = y + (i - scroll)
+            if row >= h - 2:
+                break
+
+            is_sel = i == sel
+            sev = f.get("severity", "unknown")
+            sev_color = SEV_COLORS.get(sev, C_MUTED)
+            score = f.get("score", 0)
+            reachable = "R" if f.get("reachable") else "·"
+            file_name = os.path.basename(f.get("file", "?"))
+            if len(file_name) > 30:
+                file_name = file_name[:27] + "..."
+            line = f.get("line", 0)
+            func = (f.get("function") or "?")[:20]
+            cwe = f"CWE-{f['cwe_id']}" if f.get("cwe_id") else ""
+            analyzers = ",".join(f.get("analyzers", [f.get("analyzer", "?")])[:3])
+
+            prefix = " >" if is_sel else "  "
+            row_text = f"{f.get('rank', i+1):4d}  {sev:8s}  {score:5.3f}  {reachable:1s}  {file_name:30s}  {line:5d}  {func:20s}  {cwe:>7s}  {analyzers}"
+
+            if is_sel:
+                safe_addstr(stdscr, row, 0, prefix, curses.color_pair(C_SELECTED) | curses.A_BOLD)
+                safe_addstr(stdscr, row, 2, row_text[:w-3], curses.color_pair(C_SELECTED) | curses.A_BOLD)
+            else:
+                safe_addstr(stdscr, row, 0, prefix)
+                # Severity column in color
+                safe_addstr(stdscr, row, 2, f"{f.get('rank', i+1):4d}  ", curses.A_NORMAL)
+                safe_addstr(stdscr, row, 8, f"{sev:8s}", curses.color_pair(sev_color) | curses.A_BOLD)
+                rest = f"  {score:5.3f}  {reachable:1s}  {file_name:30s}  {line:5d}  {func:20s}  {cwe:>7s}  {analyzers}"
+                safe_addstr(stdscr, row, 16, rest[:w-17], curses.A_NORMAL)
+
+        # Footer with controls
+        footer = "  j/k:nav  Enter:detail  f:severity  r:reachable  t:tool  c:cwe  s:sort  /:search  x:clear  q:back"
+        draw_footer(stdscr, footer, h, w)
+        stdscr.refresh()
+
+        key = stdscr.getch()
+
+        if key in (curses.KEY_UP, ord('k')):
+            sel = max(0, sel - 1)
+        elif key in (curses.KEY_DOWN, ord('j')):
+            sel = min(max(0, len(filtered) - 1), sel + 1)
+        elif key == ord('g'):
+            sel = 0
+            scroll = 0
+        elif key == ord('G'):
+            sel = max(0, len(filtered) - 1)
+        elif key in (curses.KEY_NPAGE, 4):  # Page Down / Ctrl-D
+            sel = min(len(filtered) - 1, sel + visible)
+        elif key in (curses.KEY_PPAGE, 21):  # Page Up / Ctrl-U
+            sel = max(0, sel - visible)
+        elif key in (curses.KEY_ENTER, 10, 13):
+            if filtered:
+                detail_mode = True
+        elif key == ord('f'):
+            sevs = [None, "critical", "high", "medium", "low"]
+            labels = ["All", "Critical", "High", "Medium", "Low"]
+            choice = _cycle_menu(stdscr, "Severity filter:", labels, sevs, filter_sev)
+            if choice is not None or choice != filter_sev:
+                filter_sev = choice
+                sel = 0
+                scroll = 0
+        elif key == ord('r'):
+            filter_reachable = not filter_reachable
+            sel = 0
+            scroll = 0
+        elif key == ord('t'):
+            options = [None] + all_analyzers
+            labels = ["All"] + all_analyzers
+            choice = _cycle_menu(stdscr, "Analyzer filter:", labels, options, filter_analyzer)
+            if choice != filter_analyzer:
+                filter_analyzer = choice
+                sel = 0
+                scroll = 0
+        elif key == ord('c'):
+            options = [None] + all_cwes
+            labels = ["All"] + [f"CWE-{c}" for c in all_cwes]
+            choice = _cycle_menu(stdscr, "CWE filter:", labels, options, filter_cwe)
+            if choice != filter_cwe:
+                filter_cwe = choice
+                sel = 0
+                scroll = 0
+        elif key == ord('s'):
+            sorts = ["score", "severity", "file", "cwe"]
+            idx = sorts.index(sort_key) if sort_key in sorts else 0
+            sort_key = sorts[(idx + 1) % len(sorts)]
+        elif key == ord('/'):
+            text = _text_input(stdscr, "Search: ")
+            if text is not None:
+                search_text = text
+                sel = 0
+                scroll = 0
+        elif key == ord('x'):
+            filter_sev = None
+            filter_reachable = False
+            filter_analyzer = None
+            filter_cwe = None
+            search_text = ""
+            sel = 0
+            scroll = 0
+        elif key in (27, ord('q'), curses.KEY_BACKSPACE, 127):
+            return
+
+
+def _cycle_menu(stdscr, title, labels, values, current):
+    h, w = stdscr.getmaxyx()
+    menu_h = min(len(labels) + 4, h - 4)
+    menu_w = max(len(title) + 4, max(len(l) for l in labels) + 8, 30)
+    menu_y = max(0, (h - menu_h) // 2)
+    menu_x = max(0, (w - menu_w) // 2)
+
+    sel = 0
+    for i, v in enumerate(values):
+        if v == current:
+            sel = i
+            break
+
+    while True:
+        for row in range(menu_h):
+            safe_addstr(stdscr, menu_y + row, menu_x, " " * menu_w, curses.color_pair(C_HEADER))
+
+        safe_addstr(stdscr, menu_y, menu_x + 2, title, curses.color_pair(C_HEADER) | curses.A_BOLD)
+        safe_addstr(stdscr, menu_y + 1, menu_x, "─" * menu_w, curses.color_pair(C_HEADER))
+
+        for i, label in enumerate(labels):
+            if menu_y + 2 + i >= menu_y + menu_h - 1:
+                break
+            is_sel = i == sel
+            marker = " > " if is_sel else "   "
+            check = " *" if values[i] == current else "  "
+            attr = curses.color_pair(C_SELECTED) | curses.A_BOLD if is_sel else curses.color_pair(C_HEADER)
+            safe_addstr(stdscr, menu_y + 2 + i, menu_x, f"{marker}{label}{check}".ljust(menu_w), attr)
+
+        stdscr.refresh()
+        key = stdscr.getch()
+
+        if key in (curses.KEY_UP, ord('k')):
+            sel = max(0, sel - 1)
+        elif key in (curses.KEY_DOWN, ord('j')):
+            sel = min(len(labels) - 1, sel + 1)
+        elif key in (curses.KEY_ENTER, 10, 13):
+            return values[sel]
+        elif key in (27, ord('q')):
+            return current
+
+
+def _finding_detail(stdscr, finding, all_findings):
+    scroll = 0
+
+    while True:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        draw_header(stdscr, f"Finding #{finding.get('rank', '?')}", w)
+
+        lines = []
+        sev = finding.get("severity", "unknown")
+
+        lines.append(("Severity", sev, SEV_COLORS.get(sev, C_MUTED)))
+        lines.append(("Score", f"{finding.get('score', 0):.4f}", C_ACCENT))
+        lines.append(("Reachable", "Yes" if finding.get("reachable") else "No",
+                       C_OK if finding.get("reachable") else C_ERR))
+        lines.append(("File", finding.get("file", "?"), C_ACCENT))
+        lines.append(("Line", str(finding.get("line", "?")), C_ACCENT))
+        lines.append(("Function", finding.get("function") or "?", C_ACCENT))
+        if finding.get("cwe_id"):
+            lines.append(("CWE", f"CWE-{finding['cwe_id']}: {finding.get('cwe_name', '')}", C_ACCENT))
+        lines.append(("Analyzers", ", ".join(finding.get("analyzers", [finding.get("analyzer", "?")])), C_ACCENT))
+
+        lines.append(("", "", 0))
+        lines.append(("Message", "", C_TITLE))
+
+        msg = finding.get("message", "")
+        for mline in msg.split("\n"):
+            while len(mline) > w - 6:
+                lines.append(("", mline[:w-6], C_MUTED))
+                mline = mline[w-6:]
+            lines.append(("", mline, C_MUTED))
+
+        breakdown = finding.get("score_breakdown", {})
+        if breakdown:
+            lines.append(("", "", 0))
+            lines.append(("Score Breakdown", "", C_TITLE))
+            for k, v in breakdown.items():
+                bar_len = int(v * 20)
+                bar = "█" * bar_len + "░" * (20 - bar_len)
+                lines.append(("", f"  {k:15s} {v:.4f}  {bar}", C_ACCENT))
+
+        triage = finding.get("triage", {})
+        if triage:
+            lines.append(("", "", 0))
+            lines.append(("LLM Triage", "", C_TITLE))
+            verdict = triage.get("verdict", "?")
+            vcolor = C_OK if verdict == "confirmed" else C_WARN if verdict == "likely" else C_MUTED
+            lines.append(("Verdict", verdict, vcolor))
+            if triage.get("confidence"):
+                lines.append(("Confidence", f"{triage['confidence']:.0%}", C_ACCENT))
+            if triage.get("reasoning"):
+                lines.append(("Reasoning", "", C_MUTED))
+                for rline in triage["reasoning"].split("\n"):
+                    while len(rline) > w - 6:
+                        lines.append(("", rline[:w-6], C_MUTED))
+                        rline = rline[w-6:]
+                    lines.append(("", rline, C_MUTED))
+
+        y = 2
+        visible = h - 4
+        for i in range(scroll, min(scroll + visible, len(lines))):
+            label, value, color = lines[i]
+            row = y + (i - scroll)
+            if row >= h - 2:
+                break
+            if label:
+                safe_addstr(stdscr, row, 2, f"{label + ':':<18s}", curses.color_pair(C_MUTED))
+                safe_addstr(stdscr, row, 20, value[:w-22], curses.color_pair(color) | curses.A_BOLD)
+            elif value:
+                safe_addstr(stdscr, row, 4, value[:w-6], curses.color_pair(color))
+
+        draw_footer(stdscr, "  j/k: scroll  |  Esc: back to list", h, w)
+        stdscr.refresh()
+
+        key = stdscr.getch()
+        if key in (curses.KEY_UP, ord('k')):
+            scroll = max(0, scroll - 1)
+        elif key in (curses.KEY_DOWN, ord('j')):
+            scroll = min(max(0, len(lines) - visible), scroll + 1)
+        elif key in (curses.KEY_NPAGE, 4):
+            scroll = min(max(0, len(lines) - visible), scroll + visible)
+        elif key in (curses.KEY_PPAGE, 21):
+            scroll = max(0, scroll - visible)
+        elif key == ord('g'):
+            scroll = 0
+        elif key == ord('G'):
+            scroll = max(0, len(lines) - visible)
+        elif key in (27, ord('q'), curses.KEY_BACKSPACE, 127, curses.KEY_ENTER, 10, 13):
+            return
 
 
 # ═══════════════════════════════════════════════════════════

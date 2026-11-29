@@ -9,6 +9,7 @@ build/
 output/
 demo-output/
 demo-target/
+scans/
 *.plist
 
 .venv/
