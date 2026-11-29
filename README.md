@@ -174,6 +174,3 @@ venom/
 └── pyproject.toml
 ```
 
-## CS 494 — University of Illinois Chicago
-
-Built for CS 494: Advanced Topics in Software Engineering.
